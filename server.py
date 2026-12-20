@@ -76,6 +76,7 @@ def clean_light(d):
         return {
             "home": home,
             "name": name[:40],
+            "on": bool(d.get("on", True)),
             "shape": shape,
             "x": clamp(float(d["x"]), -10000.0, 10000.0),
             "y": clamp(float(d["y"]), -10000.0, 10000.0),
