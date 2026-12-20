@@ -10,6 +10,7 @@ Pour du wss:// public, le placer derriere un proxy TLS (Caddy / nginx), voir LIS
 """
 import asyncio
 import json
+import math
 import os
 import re
 from http import HTTPStatus
@@ -21,12 +22,16 @@ HOST = os.environ.get("HOST", "0.0.0.0")
 MAX_MSG = 64 * 1024
 MAX_ROOM_CLIENTS = 30
 MAX_KEYS = 500
+MAX_LIGHTS = 200  # custom lights per room
+ID_RE = re.compile(r"^[0-9a-f]{8,40}$")
 ROOM_RE = re.compile(r"^[0-9a-f]{64}$")
 
 rooms = {}  # id -> {"state": {key: setting}, "clients": set()}
 
 
 def clamp(x, lo, hi):
+    if not math.isfinite(x):
+        raise ValueError("non finite number")
     return max(lo, min(hi, x))
 
 
@@ -34,7 +39,7 @@ def clean_setting(d):
     if not isinstance(d, dict):
         return None
     try:
-        return {
+        out = {
             "on": bool(d["on"]),
             "mult": clamp(float(d["mult"]), 0.0, 10.0),
             "useColor": bool(d["useColor"]),
@@ -42,9 +47,61 @@ def clean_setting(d):
             "g": clamp(float(d["g"]), 0.0, 1.0),
             "b": clamp(float(d["b"]), 0.0, 1.0),
             "hide": bool(d.get("hide", False)),
+            # Rainbow effect (the colour is computed from the clock on each client, so everyone sees the same thing).
+            "rainbow": bool(d.get("rainbow", False)),
+            "rperiod": clamp(float(d.get("rperiod", 10.0)), 1.0, 600.0),
+            "rwave": clamp(float(d.get("rwave", 0.0)), 0.0, 1.0),
         }
+        # Effet arc-en-ciel (optionnel) : champs ajoutes seulement s'il est actif, pour ne rien changer aux anciens clients.
+        if d.get("fx"):
+            out["fx"] = True
+            out["fxPeriod"] = clamp(float(d.get("fxPeriod", 10.0)), 1.0, 600.0)
+            out["fxWave"] = clamp(float(d.get("fxWave", 0.0)), 0.0, 1.0)
+        return out
     except (KeyError, TypeError, ValueError):
         return None
+
+
+def clean_light(d):
+    """Custom light (position, rotation, look). Every number is bounded; anything odd drops the whole message."""
+    if not isinstance(d, dict):
+        return None
+    try:
+        name, home = d.get("name", "Light"), d.get("home", "")
+        if not isinstance(name, str) or not isinstance(home, str) or len(home) > 60:
+            return None
+        shape = int(d["shape"])
+        if shape not in (2, 3, 4, 5):
+            return None
+        return {
+            "home": home,
+            "name": name[:40],
+            "shape": shape,
+            "x": clamp(float(d["x"]), -10000.0, 10000.0),
+            "y": clamp(float(d["y"]), -10000.0, 10000.0),
+            "z": clamp(float(d["z"]), -10000.0, 10000.0),
+            "qx": clamp(float(d["qx"]), -1.0, 1.0),
+            "qy": clamp(float(d["qy"]), -1.0, 1.0),
+            "qz": clamp(float(d["qz"]), -1.0, 1.0),
+            "qw": clamp(float(d["qw"]), -1.0, 1.0),
+            "len": clamp(float(d["len"]), 0.01, 100.0),
+            "r": clamp(float(d["r"]), 0.0, 1.0),
+            "g": clamp(float(d["g"]), 0.0, 1.0),
+            "b": clamp(float(d["b"]), 0.0, 1.0),
+            "i": clamp(float(d["i"]), 0.0, 10.0),
+            "range": clamp(float(d["range"]), 0.1, 200.0),
+            "ft": int(clamp(float(d["ft"]), 0.0, 3.0)),
+            "fo": clamp(float(d["fo"]), 0.0, 20.0),
+            "rb": bool(d.get("rb", False)),
+            "rp": clamp(float(d.get("rp", 10.0)), 1.0, 600.0),
+            "rw": clamp(float(d.get("rw", 0.0)), 0.0, 1.0),
+        }
+    except (KeyError, TypeError, ValueError, OverflowError):
+        return None
+
+
+def clean_id(k):
+    return k if isinstance(k, str) and ID_RE.match(k) else None
 
 
 def clean_key(k):
@@ -82,13 +139,13 @@ async def handler(ws):
                 if not isinstance(rid, str) or not ROOM_RE.match(rid):
                     await ws.close(1008, "salle invalide")
                     return
-                r = rooms.setdefault(rid, {"state": {}, "clients": set()})
+                r = rooms.setdefault(rid, {"state": {}, "lights": {}, "clients": set()})
                 if len(r["clients"]) >= MAX_ROOM_CLIENTS:
                     await ws.close(1008, "salle pleine")
                     return
                 room_id, room = rid, r
                 room["clients"].add(ws)
-                await send(ws, {"t": "state", "lamps": room["state"]})
+                await send(ws, {"t": "state", "lamps": room["state"], "lights": room["lights"]})
                 await broadcast(room, {"t": "peers", "n": len(room["clients"])})
 
             elif room is None:
@@ -102,6 +159,22 @@ async def handler(ws):
                     continue
                 room["state"][key] = s
                 await broadcast(room, {"t": "set", "key": key, "s": s}, skip=ws)
+
+            elif t == "lset":
+                lid, light = clean_id(msg.get("id")), clean_light(msg.get("l"))
+                if lid is None or light is None:
+                    continue
+                if lid not in room["lights"] and len(room["lights"]) >= MAX_LIGHTS:
+                    continue
+                room["lights"][lid] = light
+                await broadcast(room, {"t": "lset", "id": lid, "l": light}, skip=ws)
+
+            elif t == "ldel":
+                lid = clean_id(msg.get("id"))
+                if lid is None:
+                    continue
+                room["lights"].pop(lid, None)
+                await broadcast(room, {"t": "ldel", "id": lid}, skip=ws)
 
             elif t == "reset":
                 key = clean_key(msg.get("key"))
